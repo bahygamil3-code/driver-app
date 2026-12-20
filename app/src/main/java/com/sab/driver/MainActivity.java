@@ -32,6 +32,8 @@ public class MainActivity extends AppCompatActivity {
     private static final String PREFS = "driver_prefs";
     private static final String KEY_URL = "driver_url";
     private static final int REQ_PERMS = 101;
+    // الرابط الافتراضي لصفحة الطيار (الطيار مش محتاج يكتب حاجة)
+    private static final String DEFAULT_URL = "https://appsgates.com/Delivery/index.php?route=driver";
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -82,11 +84,8 @@ public class MainActivity extends AppCompatActivity {
     private void loadDriverUrl() {
         SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
         String url = p.getString(KEY_URL, "");
-        if (url == null || url.isEmpty()) {
-            askForUrl();
-        } else {
-            web.loadUrl(url);
-        }
+        if (url == null || url.isEmpty()) url = DEFAULT_URL; // يفتح على طول من غير ما يسأل
+        web.loadUrl(url);
     }
 
     // أول تشغيل: اطلب رابط صفحة الطيار (يتسجّل ومايتسألش تاني)
