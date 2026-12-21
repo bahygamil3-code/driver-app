@@ -29,6 +29,8 @@ import androidx.core.content.ContextCompat;
 public class MainActivity extends AppCompatActivity {
 
     private WebView web;
+    // علم بيقول هل التطبيق قدّام المستخدم دلوقتي — الخدمة بتستخدمه عشان تطلّع تنبيه ناتيف بس وهو في الخلفية
+    public static volatile boolean isForeground = false;
     private static final String PREFS = "driver_prefs";
     private static final String KEY_URL = "driver_url";
     private static final int REQ_PERMS = 101;
@@ -77,8 +79,23 @@ public class MainActivity extends AppCompatActivity {
         });
 
         requestRuntimePermissions();
+        requestBatteryExemption();
         startKeepAlive();
         loadDriverUrl();
+    }
+
+    // اطلب إعفاء التطبيق من تحسين البطارية عشان النظام ما يوقّفش الخدمة وهو مقفول
+    private void requestBatteryExemption() {
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void loadDriverUrl() {
@@ -139,11 +156,15 @@ public class MainActivity extends AppCompatActivity {
     // مهم: ما نوقّفش مؤقتات الصفحة لما التطبيق يروح للخلفية — عشان الصوت والبولينج يفضلوا شغالين
     @Override protected void onPause() {
         super.onPause();
-        // لا نستدعي web.onPause() عمدًا
+        isForeground = false;
+        // احفظ الكوكيز (جلسة الدخول) عشان الخدمة تقدر تفحص السيرفر وهو في الخلفية
+        try { android.webkit.CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
+        // لا نستدعي web.onPause() عمدًا — عشان البولينج والصوت يفضلوا شغالين
     }
 
     @Override protected void onResume() {
         super.onResume();
+        isForeground = true;
         web.resumeTimers();
     }
 

@@ -7,38 +7,60 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.RingtoneManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.webkit.CookieManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
 
 /**
- * خدمة في المقدمة بإشعار ثابت + Wake Lock.
- * دي اللي بتمنع أندرويد من إيقاف التطبيق في الخلفية، فيفضل الصوت/الاهتزاز/الـ GPS شغّالين.
+ * خدمة في المقدمة بإشعار ثابت + Wake Lock، وكمان بتفحص السيرفر دوريًا (Native Polling)
+ * عشان تطلّع تنبيه ناتيف بأوردر جديد حتى لو التطبيق في الخلفية أو مقفول —
+ * من غير ما تعتمد على صفحة الويب اللي بتقف لما التطبيق يروح للخلفية.
  */
 public class KeepAliveService extends Service {
 
-    private static final String CH_ID = "driver_keepalive";
+    private static final String CH_KEEP   = "driver_keepalive";   // الإشعار الثابت (هادئ)
+    private static final String CH_ORDERS = "driver_orders";      // تنبيه الأوردرات (عالي + صوت + اهتزاز)
+    private static final String PREFS = "driver_prefs";
+    private static final String KEY_URL = "driver_url";
+    private static final String KEY_LAST_ID = "last_order_id";
+    private static final String DEFAULT_URL = "https://appsgates.com/Delivery/index.php?route=driver";
+    private static final long POLL_MS = 20000;  // كل 20 ثانية
+
     private PowerManager.WakeLock wakeLock;
+    private volatile boolean running = true;
+    private Thread poller;
 
     @Override
     public void onCreate() {
         super.onCreate();
-        createChannel();
+        createChannels();
 
         Intent open = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open,
             PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
 
-        Notification n = new Notification.Builder(this, CH_ID)
-            .setContentTitle("طيار الدليفري شغّال")
+        Notification n = new Notification.Builder(this, CH_KEEP)
+            .setContentTitle("كابتن الدليفري شغّال")
             .setContentText("التتبع والتنبيهات شغّالة في الخلفية")
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
             .setContentIntent(pi)
             .setOngoing(true)
             .build();
 
-        // أندرويد 10+ يحتاج نوع الخدمة صراحةً
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
         } else if (Build.VERSION.SDK_INT >= 29) {
@@ -47,28 +69,149 @@ public class KeepAliveService extends Service {
             startForeground(1, n);
         }
 
-        // Wake lock يخلي المعالج صاحي عشان البولينج والصوت
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "driver:keepalive");
         wakeLock.setReferenceCounted(false);
         wakeLock.acquire();
+
+        startPolling();
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        return START_STICKY; // لو النظام قفلها ترجع تشتغل
+        return START_STICKY;
     }
 
-    private void createChannel() {
+    // ===================== الفحص الدوري الناتيف =====================
+    private void startPolling() {
+        if (poller != null) return;
+        poller = new Thread(() -> {
+            // أول دورة: نضبط آخر رقم معروف من غير تنبيه (عشان ما نزعّقش للأوردرات القديمة)
+            boolean firstRun = getPrefs().getLong(KEY_LAST_ID, -1) < 0;
+            while (running) {
+                try {
+                    // نفضّل firstRun صامت لحد أول فحص ناجح فيه جلسة فعلية (عشان ما نزعّقش للأوردرات القايمة)
+                    boolean polled = pollOnce(firstRun);
+                    if (polled) firstRun = false;
+                } catch (Throwable ignored) {}
+                try { Thread.sleep(POLL_MS); } catch (InterruptedException e) { break; }
+            }
+        }, "driver-poller");
+        poller.setDaemon(true);
+        poller.start();
+    }
+
+    /** يرجّع true لو تم فحص ناجح بجلسة فعلية (رد 200). */
+    private boolean pollOnce(boolean silentInit) throws Exception {
+        String pollUrl = buildPollUrl();
+        String cookie = CookieManager.getInstance().getCookie(pollUrl);
+        if (cookie == null || cookie.isEmpty()) return false; // لسه مسجّلش دخول — مفيش جلسة
+
+        HttpURLConnection c = (HttpURLConnection) new URL(pollUrl).openConnection();
+        c.setRequestMethod("GET");
+        c.setConnectTimeout(12000);
+        c.setReadTimeout(12000);
+        c.setRequestProperty("Cookie", cookie);
+        c.setRequestProperty("Accept", "application/json");
+        int code = c.getResponseCode();
+        if (code != 200) { c.disconnect(); return false; }
+
+        StringBuilder sb = new StringBuilder();
+        try (BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"))) {
+            String line; while ((line = br.readLine()) != null) sb.append(line);
+        }
+        c.disconnect();
+
+        JSONObject root = new JSONObject(sb.toString());
+        if (!root.optBoolean("ok", false)) return true;
+        JSONArray orders = root.optJSONArray("orders");
+        if (orders == null) return true;
+
+        long lastSeen = getPrefs().getLong(KEY_LAST_ID, 0);
+        long maxId = lastSeen;
+        // الأوردرات مرتّبة تنازليًا (الأحدث الأول)
+        for (int i = 0; i < orders.length(); i++) {
+            JSONObject o = orders.optJSONObject(i);
+            if (o == null) continue;
+            long id = o.optLong("id", 0);
+            if (id > maxId) maxId = id;
+            if (!silentInit && id > lastSeen) {
+                // أوردر جديد — طلّع تنبيه (بس لو التطبيق مش قدّام المستخدم)
+                if (!MainActivity.isForeground) {
+                    String num = o.optString("order_number", String.valueOf(id));
+                    String branch = o.optString("branch_name", "");
+                    String cust = o.optString("customer_name", "");
+                    String body = "فرع " + branch + (cust.isEmpty() ? "" : " — " + cust);
+                    showOrderNotification((int) id, "🛵 أوردر جديد #" + num, body);
+                }
+            }
+        }
+        if (maxId != lastSeen) {
+            getPrefs().edit().putLong(KEY_LAST_ID, maxId).apply();
+        }
+        return true;
+    }
+
+    private String buildPollUrl() {
+        String base = getPrefs().getString(KEY_URL, "");
+        if (base == null || base.isEmpty()) base = DEFAULT_URL;
+        // شيل الكويري (?route=...) واستبدل آخر جزء (index.php) بـ api.php?endpoint=driver_poll
+        int q = base.indexOf('?');
+        if (q >= 0) base = base.substring(0, q);
+        int slash = base.lastIndexOf('/');
+        String dir = slash >= 0 ? base.substring(0, slash + 1) : base + "/";
+        return dir + "api.php?endpoint=driver_poll";
+    }
+
+    private void showOrderNotification(int id, String title, String body) {
+        Intent open = new Intent(this, MainActivity.class);
+        open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, id, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+
+        Notification.Builder b = new Notification.Builder(this, CH_ORDERS)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setSmallIcon(android.R.drawable.ic_dialog_email)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setPriority(Notification.PRIORITY_MAX);
+
+        if (Build.VERSION.SDK_INT < 26) {
+            b.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
+            b.setVibrate(new long[]{0, 500, 250, 500});
+        }
+        ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(100000 + id, b.build());
+    }
+
+    private SharedPreferences getPrefs() {
+        return getSharedPreferences(PREFS, MODE_PRIVATE);
+    }
+
+    private void createChannels() {
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CH_ID, "تشغيل الطيار في الخلفية", NotificationManager.IMPORTANCE_LOW);
-            ch.setShowBadge(false);
-            ((NotificationManager) getSystemService(NotificationManager.class)).createNotificationChannel(ch);
+            NotificationManager nm = (NotificationManager) getSystemService(NotificationManager.class);
+            NotificationChannel keep = new NotificationChannel(CH_KEEP, "تشغيل الكابتن في الخلفية", NotificationManager.IMPORTANCE_LOW);
+            keep.setShowBadge(false);
+            nm.createNotificationChannel(keep);
+
+            NotificationChannel orders = new NotificationChannel(CH_ORDERS, "تنبيهات الأوردرات الجديدة", NotificationManager.IMPORTANCE_HIGH);
+            orders.setDescription("تنبيه فوري عند إسناد أوردر جديد للكابتن");
+            orders.enableVibration(true);
+            orders.setVibrationPattern(new long[]{0, 500, 250, 500});
+            orders.enableLights(true);
+            AudioAttributes aa = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
+            orders.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), aa);
+            nm.createNotificationChannel(orders);
         }
     }
 
     @Override
     public void onDestroy() {
+        running = false;
+        if (poller != null) poller.interrupt();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
     }
