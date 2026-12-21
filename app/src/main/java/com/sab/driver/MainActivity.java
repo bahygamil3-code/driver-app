@@ -33,7 +33,21 @@ public class MainActivity extends AppCompatActivity {
     public static volatile boolean isForeground = false;
     private static final String PREFS = "driver_prefs";
     private static final String KEY_URL = "driver_url";
+    static final String KEY_TOKEN = "device_token";
+    static final String KEY_DRIVER_ID = "driver_id";
     private static final int REQ_PERMS = 101;
+
+    /** جسر JavaScript: صفحة الكابتن بتنده DriverBridge.saveAuth(driverId, token) */
+    public class DriverBridge {
+        @android.webkit.JavascriptInterface
+        public void saveAuth(String driverId, String token) {
+            if (token == null || token.isEmpty()) return;
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                .putString(KEY_TOKEN, token)
+                .putString(KEY_DRIVER_ID, driverId == null ? "" : driverId)
+                .apply();
+        }
+    }
     // الرابط الافتراضي لصفحة الطيار (الطيار مش محتاج يكتب حاجة)
     private static final String DEFAULT_URL = "https://appsgates.com/Delivery/index.php?route=driver";
 
@@ -56,6 +70,9 @@ public class MainActivity extends AppCompatActivity {
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(true);
+
+        // جسر JS: صفحة الكابتن بتسلّم التوكن الدائم للتطبيق عشان الخدمة تفحص السيرفر بدون جلسة
+        web.addJavascriptInterface(new DriverBridge(), "DriverBridge");
 
         web.setWebViewClient(new WebViewClient() {
             @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {

@@ -1,5 +1,6 @@
 package com.sab.driver;
 
+import android.app.AlarmManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -124,18 +125,22 @@ public class KeepAliveService extends Service {
         poller.start();
     }
 
-    /** يرجّع true لو تم فحص ناجح بجلسة فعلية (رد 200). */
+    /** يرجّع true لو تم فحص ناجح (رد 200) — بالتوكن الدائم أو بالجلسة. */
     private boolean pollOnce(boolean silentInit) throws Exception {
-        String pollUrl = buildPollUrl();
-        String cookie = CookieManager.getInstance().getCookie(pollUrl);
-        if (cookie == null || cookie.isEmpty()) return false; // لسه مسجّلش دخول — مفيش جلسة
+        String token = getPrefs().getString("device_token", "");
+        String pollUrl = buildPollUrl(token);
 
         HttpURLConnection c = (HttpURLConnection) new URL(pollUrl).openConnection();
         c.setRequestMethod("GET");
         c.setConnectTimeout(12000);
         c.setReadTimeout(12000);
-        c.setRequestProperty("Cookie", cookie);
         c.setRequestProperty("Accept", "application/json");
+        if (token == null || token.isEmpty()) {
+            // مفيش توكن لسه — جرّب بجلسة الـ WebView (كوكي)
+            String cookie = CookieManager.getInstance().getCookie(pollUrl);
+            if (cookie == null || cookie.isEmpty()) { c.disconnect(); return false; }
+            c.setRequestProperty("Cookie", cookie);
+        }
         int code = c.getResponseCode();
         if (code != 200) { c.disconnect(); return false; }
 
@@ -175,7 +180,7 @@ public class KeepAliveService extends Service {
         return true;
     }
 
-    private String buildPollUrl() {
+    private String buildPollUrl(String token) {
         String base = getPrefs().getString(KEY_URL, "");
         if (base == null || base.isEmpty()) base = DEFAULT_URL;
         // شيل الكويري (?route=...) واستبدل آخر جزء (index.php) بـ api.php?endpoint=driver_poll
@@ -183,7 +188,11 @@ public class KeepAliveService extends Service {
         if (q >= 0) base = base.substring(0, q);
         int slash = base.lastIndexOf('/');
         String dir = slash >= 0 ? base.substring(0, slash + 1) : base + "/";
-        return dir + "api.php?endpoint=driver_poll";
+        String url = dir + "api.php?endpoint=driver_poll";
+        if (token != null && !token.isEmpty()) {
+            try { url += "&token=" + java.net.URLEncoder.encode(token, "UTF-8"); } catch (Exception e) {}
+        }
+        return url;
     }
 
     private void showOrderNotification(int id, String title, String body) {
@@ -275,9 +284,24 @@ public class KeepAliveService extends Service {
         }
     }
 
+    // لما الكابتن يشيل التطبيق من المهام — جدوِل إعادة تشغيل الخدمة بعد ثانيتين (محاولة إحياء)
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        try {
+            int immut = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
+            Intent restart = new Intent(getApplicationContext(), KeepAliveService.class);
+            restart.setPackage(getPackageName());
+            PendingIntent pi = PendingIntent.getService(this, 11, restart, PendingIntent.FLAG_ONE_SHOT | immut);
+            AlarmManager am = (AlarmManager) getSystemService(ALARM_SERVICE);
+            if (am != null) am.set(AlarmManager.RTC_WAKEUP, System.currentTimeMillis() + 2000, pi);
+        } catch (Throwable ignored) {}
+        super.onTaskRemoved(rootIntent);
+    }
+
     @Override
     public void onDestroy() {
         running = false;
+        stopAlarm();
         if (poller != null) poller.interrupt();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
