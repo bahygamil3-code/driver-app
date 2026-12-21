@@ -10,11 +10,16 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
+import android.media.MediaPlayer;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.webkit.CookieManager;
 
 import org.json.JSONArray;
@@ -32,17 +37,25 @@ import java.net.URL;
  */
 public class KeepAliveService extends Service {
 
-    private static final String CH_KEEP   = "driver_keepalive";   // الإشعار الثابت (هادئ)
-    private static final String CH_ORDERS = "driver_orders";      // تنبيه الأوردرات (عالي + صوت + اهتزاز)
+    private static final String CH_KEEP   = "driver_keepalive";    // الإشعار الثابت (هادئ)
+    private static final String CH_ORDERS = "driver_orders_v2";    // تنبيه الأوردرات (عالي، الصوت/الاهتزاز من المنبّه المستمر)
     private static final String PREFS = "driver_prefs";
     private static final String KEY_URL = "driver_url";
     private static final String KEY_LAST_ID = "last_order_id";
     private static final String DEFAULT_URL = "https://appsgates.com/Delivery/index.php?route=driver";
     private static final long POLL_MS = 20000;  // كل 20 ثانية
 
+    private static final String ACTION_STOP_ALARM = "com.sab.driver.STOP_ALARM";
+    private static final long ALARM_MAX_MS = 120000; // أقصى مدة رنين مستمر (دقيقتين) لو محدش رد
+
     private PowerManager.WakeLock wakeLock;
     private volatile boolean running = true;
     private Thread poller;
+
+    // تنبيه مستمر (صوت منبّه + اهتزاز) لحد ما الكابتن يفتح التطبيق أو يدوس إيقاف
+    private MediaPlayer alarmPlayer;
+    private Vibrator vibrator;
+    private Handler alarmHandler;
 
     @Override
     public void onCreate() {
@@ -79,7 +92,17 @@ public class KeepAliveService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP_ALARM.equals(intent.getAction())) {
+            stopAlarm();
+        }
         return START_STICKY;
+    }
+
+    /** يوقف الرنين — بينده من زرار الإشعار أو لما الكابتن يفتح التطبيق. */
+    public static void requestStopAlarm(Context ctx) {
+        Intent i = new Intent(ctx, KeepAliveService.class);
+        i.setAction(ACTION_STOP_ALARM);
+        try { ctx.startService(i); } catch (Throwable ignored) {}
     }
 
     // ===================== الفحص الدوري الناتيف =====================
@@ -164,10 +187,14 @@ public class KeepAliveService extends Service {
     }
 
     private void showOrderNotification(int id, String title, String body) {
+        int immut = Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0;
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent pi = PendingIntent.getActivity(this, id, open,
-            PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+        PendingIntent pi = PendingIntent.getActivity(this, id, open, PendingIntent.FLAG_UPDATE_CURRENT | immut);
+
+        // زرار «تم / إيقاف الصوت» يوقّف الرنين
+        Intent stop = new Intent(this, KeepAliveService.class).setAction(ACTION_STOP_ALARM);
+        PendingIntent stopPi = PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_UPDATE_CURRENT | immut);
 
         Notification.Builder b = new Notification.Builder(this, CH_ORDERS)
             .setContentTitle(title)
@@ -175,13 +202,56 @@ public class KeepAliveService extends Service {
             .setSmallIcon(android.R.drawable.ic_dialog_email)
             .setContentIntent(pi)
             .setAutoCancel(true)
-            .setPriority(Notification.PRIORITY_MAX);
+            .setPriority(Notification.PRIORITY_MAX)
+            .setCategory(Notification.CATEGORY_CALL)
+            .setFullScreenIntent(pi, true)   // يظهر بقوة حتى والشاشة مقفولة
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "تم / إيقاف الصوت", stopPi);
 
         if (Build.VERSION.SDK_INT < 26) {
-            b.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION));
-            b.setVibrate(new long[]{0, 500, 250, 500});
+            b.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM));
+            b.setVibrate(new long[]{0, 700, 500, 700, 500});
         }
         ((NotificationManager) getSystemService(NOTIFICATION_SERVICE)).notify(100000 + id, b.build());
+
+        // ابدأ الرنين المستمر (صوت منبّه + اهتزاز) لحد ما يفتح التطبيق أو يدوس إيقاف
+        startAlarm();
+    }
+
+    private void startAlarm() {
+        stopAlarm(); // اقفل أي رنين قديم الأول
+        // صوت متكرّر على ستريم المنبّه (بيرنّ حتى والموبايل على صامت/اهتزاز)
+        try {
+            Uri snd = RingtoneManager.getActualDefaultRingtoneUri(this, RingtoneManager.TYPE_ALARM);
+            if (snd == null) snd = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+            if (snd == null) snd = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            alarmPlayer = new MediaPlayer();
+            alarmPlayer.setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_ALARM)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            alarmPlayer.setDataSource(this, snd);
+            alarmPlayer.setLooping(true);
+            alarmPlayer.prepare();
+            alarmPlayer.start();
+        } catch (Throwable ignored) {}
+        // اهتزاز متكرّر (loop)
+        try {
+            vibrator = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+            long[] pattern = {0, 700, 500};
+            if (vibrator != null) {
+                if (Build.VERSION.SDK_INT >= 26) vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                else vibrator.vibrate(pattern, 0);
+            }
+        } catch (Throwable ignored) {}
+        // أمان: اقفل تلقائي بعد مدة لو محدش رد
+        if (alarmHandler == null) alarmHandler = new Handler(Looper.getMainLooper());
+        alarmHandler.removeCallbacksAndMessages(null);
+        alarmHandler.postDelayed(this::stopAlarm, ALARM_MAX_MS);
+    }
+
+    private void stopAlarm() {
+        try { if (alarmPlayer != null) { alarmPlayer.stop(); alarmPlayer.release(); alarmPlayer = null; } } catch (Throwable ignored) {}
+        try { if (vibrator != null) { vibrator.cancel(); } } catch (Throwable ignored) {}
+        try { if (alarmHandler != null) alarmHandler.removeCallbacksAndMessages(null); } catch (Throwable ignored) {}
     }
 
     private SharedPreferences getPrefs() {
@@ -195,15 +265,12 @@ public class KeepAliveService extends Service {
             keep.setShowBadge(false);
             nm.createNotificationChannel(keep);
 
+            // channel عالي الأهمية (عشان يظهر heads-up) لكن صامت — الصوت والاهتزاز بيجوا من المنبّه المستمر
             NotificationChannel orders = new NotificationChannel(CH_ORDERS, "تنبيهات الأوردرات الجديدة", NotificationManager.IMPORTANCE_HIGH);
             orders.setDescription("تنبيه فوري عند إسناد أوردر جديد للكابتن");
-            orders.enableVibration(true);
-            orders.setVibrationPattern(new long[]{0, 500, 250, 500});
+            orders.enableVibration(false);
+            orders.setSound(null, null);
             orders.enableLights(true);
-            AudioAttributes aa = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
-            orders.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION), aa);
             nm.createNotificationChannel(orders);
         }
     }

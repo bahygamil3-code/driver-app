@@ -166,6 +166,8 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         isForeground = true;
         web.resumeTimers();
+        // الكابتن فتح التطبيق — وقّف أي رنين تنبيه شغّال
+        KeepAliveService.requestStopAlarm(this);
     }
 
     @Override public void onBackPressed() {
