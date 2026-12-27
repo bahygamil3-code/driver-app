@@ -29,6 +29,15 @@ import androidx.core.content.ContextCompat;
 public class MainActivity extends AppCompatActivity {
 
     private WebView web;
+    // ===== شاشة «مفيش اتصال» + إعادة المحاولة لوحدها =====
+    private android.widget.FrameLayout root;
+    private android.view.View offline;
+    private android.widget.TextView offlineMsg;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+    private boolean loadFailed = false;     // التحميل الحالي فشل؟
+    private int retries = 0;
+    private android.net.ConnectivityManager.NetworkCallback netCb;
+    private final Runnable retryTask = this::retryNow;
     // علم بيقول هل التطبيق قدّام المستخدم دلوقتي — الخدمة بتستخدمه عشان تطلّع تنبيه ناتيف بس وهو في الخلفية
     public static volatile boolean isForeground = false;
     private static final String PREFS = "driver_prefs";
@@ -59,7 +68,10 @@ public class MainActivity extends AppCompatActivity {
         getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
         web = new WebView(this);
-        setContentView(web);
+        root = new android.widget.FrameLayout(this);
+        root.addView(web, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        root.addView(buildOfflineView(), new android.widget.FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
 
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -75,6 +87,16 @@ public class MainActivity extends AppCompatActivity {
         web.addJavascriptInterface(new DriverBridge(), "DriverBridge");
 
         web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap icon) { loadFailed = false; }
+            @Override public void onReceivedError(WebView v, android.webkit.WebResourceRequest rq, android.webkit.WebResourceError er) {
+                if (rq.isForMainFrame()) showOffline(String.valueOf(er.getDescription()));
+            }
+            @Override public void onReceivedHttpError(WebView v, android.webkit.WebResourceRequest rq, android.webkit.WebResourceResponse rs) {
+                if (rq.isForMainFrame() && rs.getStatusCode() >= 500) showOffline("HTTP " + rs.getStatusCode());
+            }
+            @Override public void onPageFinished(WebView v, String url) {
+                if (!loadFailed) { retries = 0; ui.removeCallbacks(retryTask); offline.setVisibility(android.view.View.GONE); }
+            }
             @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {
                 if (url.startsWith("tel:") || url.startsWith("https://wa.me") || url.startsWith("whatsapp:")) {
                     startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
@@ -98,7 +120,76 @@ public class MainActivity extends AppCompatActivity {
         requestRuntimePermissions();
         requestBatteryExemption();
         startKeepAlive();
+        watchNetwork();
         loadDriverUrl();
+    }
+
+    // ===================== انقطاع الاتصال =====================
+    private android.view.View buildOfflineView() {
+        float d = getResources().getDisplayMetrics().density;
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setGravity(android.view.Gravity.CENTER);
+        box.setBackgroundColor(0xFF0F172A);
+        box.setPadding((int) (24 * d), (int) (24 * d), (int) (24 * d), (int) (24 * d));
+        box.setClickable(true);
+        android.widget.TextView title = new android.widget.TextView(this);
+        title.setText("📡 مفيش اتصال بالبرنامج");
+        title.setTextColor(0xFFFFFFFF); title.setTextSize(22); title.setGravity(android.view.Gravity.CENTER);
+        offlineMsg = new android.widget.TextView(this);
+        offlineMsg.setTextColor(0xFFCBD5E1); offlineMsg.setTextSize(16); offlineMsg.setGravity(android.view.Gravity.CENTER);
+        offlineMsg.setPadding(0, (int) (14 * d), 0, (int) (22 * d));
+        android.widget.Button b = new android.widget.Button(this);
+        b.setText("حاول دلوقتي"); b.setTextSize(18);
+        b.setOnClickListener(v -> { retries = 0; retryNow(); });
+        box.addView(title); box.addView(offlineMsg); box.addView(b);
+        box.setVisibility(android.view.View.GONE);
+        offline = box;
+        return box;
+    }
+
+    private void showOffline(final String why) {
+        loadFailed = true;
+        final int[] steps = {5, 10, 20, 30};
+        final int sec = steps[Math.min(retries, steps.length - 1)];
+        retries++;
+        offlineMsg.setText("بنحاول تاني لوحدنا كل شوية…\n\n" + why);
+        offline.setVisibility(android.view.View.VISIBLE);
+        ui.removeCallbacks(retryTask);
+        ui.postDelayed(retryTask, sec * 1000L);
+        // نفرّق: النت نفسه مقطوع، ولا النت شغال والسيرفر بس هو اللي مش بيرد
+        new Thread(() -> {
+            boolean net = false;
+            java.net.HttpURLConnection c = null;
+            try {
+                c = (java.net.HttpURLConnection) new java.net.URL("https://www.gstatic.com/generate_204").openConnection();
+                c.setConnectTimeout(6000); c.setReadTimeout(6000);
+                net = c.getResponseCode() == 204;
+            } catch (Throwable ignored) {
+            } finally { if (c != null) c.disconnect(); }
+            final String m = net
+                ? "النت شغال، بس السيرفر مش بيرد على الشبكة دي.\nجرّب واي فاي أو شريحة تانية، وبلّغ الإدارة."
+                : "النت مقطوع أو ضعيف على الموبايل.\nاتأكد إن الباقة شغالة أو جرّب واي فاي.";
+            ui.post(() -> { if (loadFailed) offlineMsg.setText(m + "\n\nبنحاول تاني لوحدنا…\n" + why); });
+        }, "net-check").start();
+    }
+
+    private void retryNow() {
+        ui.removeCallbacks(retryTask);
+        if (!loadFailed) return;
+        String u = web.getUrl();
+        if (u != null && u.startsWith("http")) web.reload(); else loadDriverUrl();
+    }
+
+    // النت رجع؟ حمّل على طول من غير ما نستنى الدور
+    private void watchNetwork() {
+        try {
+            android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            netCb = new android.net.ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(@NonNull android.net.Network n) { ui.postDelayed(MainActivity.this::retryNow, 1500); }
+            };
+            cm.registerDefaultNetworkCallback(netCb);
+        } catch (Throwable ignored) { netCb = null; }
     }
 
     // اطلب إعفاء التطبيق من تحسين البطارية عشان النظام ما يوقّفش الخدمة وهو مقفول
@@ -183,6 +274,7 @@ public class MainActivity extends AppCompatActivity {
         super.onResume();
         isForeground = true;
         web.resumeTimers();
+        retryNow();
         // الكابتن فتح التطبيق — وقّف أي رنين تنبيه شغّال
         KeepAliveService.requestStopAlarm(this);
     }
@@ -192,6 +284,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     @Override protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        try { if (netCb != null) ((android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCb); } catch (Throwable ignored) {}
         stopService(new Intent(this, KeepAliveService.class));
         super.onDestroy();
     }
