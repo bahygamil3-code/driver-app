@@ -3,13 +3,14 @@ plugins { id 'com.android.application' }
 android {
     namespace 'com.sab.driver'
     compileSdk 34
+    buildFeatures { buildConfig true }
 
     defaultConfig {
         applicationId "com.sab.driver"
         minSdk 24
         targetSdk 34
-        versionCode 2
-        versionName "1.1"
+        versionCode 3
+        versionName "1.2"
     }
     // توقيع ثابت: أي نسخة جديدة تتثبّت فوق القديمة من غير مسح
     signingConfigs {

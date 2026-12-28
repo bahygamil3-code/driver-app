@@ -56,6 +56,19 @@ public class MainActivity extends AppCompatActivity {
                 .putString(KEY_DRIVER_ID, driverId == null ? "" : driverId)
                 .apply();
         }
+        /** الصفحة بعتت الموقع بنفسها، فالتطبيق ما يكررش */
+        @android.webkit.JavascriptInterface
+        public void webGps() { LocationTracker.lastWeb = System.currentTimeMillis(); }
+        /** يفتح الاتجاهات في خرائط جوجل، والتتبع بيفضل شغال */
+        @android.webkit.JavascriptInterface
+        public void openNav(String lat, String lng) {
+            final double a, b;
+            try { a = Double.parseDouble(lat); b = Double.parseDouble(lng); } catch (Exception e) { return; }
+            ui.post(() -> {
+                if (!openExternal(Uri.parse("google.navigation:q=" + a + "," + b)) && !openExternal(Uri.parse("geo:" + a + "," + b + "?q=" + a + "," + b)))
+                    openExternal(Uri.parse("https://www.google.com/maps/dir/?api=1&destination=" + a + "," + b));
+            });
+        }
     }
     // الرابط الافتراضي لصفحة الطيار (الطيار مش محتاج يكتب حاجة)
     private static final String DEFAULT_URL = "https://appsgates.com/Delivery/index.php?route=driver";
@@ -98,11 +111,15 @@ public class MainActivity extends AppCompatActivity {
                 if (!loadFailed) { retries = 0; ui.removeCallbacks(retryTask); offline.setVisibility(android.view.View.GONE); }
             }
             @Override public boolean shouldOverrideUrlLoading(WebView v, String url) {
-                if (url.startsWith("tel:") || url.startsWith("https://wa.me") || url.startsWith("whatsapp:")) {
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-                    return true;
+                Uri u = Uri.parse(url); String sc = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+                if (sc.equals("http") || sc.equals("https")) {
+                    // صفحات البرنامج جوه التطبيق، وأي موقع تاني (واتساب، خرائط) يفتح بره
+                    String home = Uri.parse(baseUrl()).getHost();
+                    if (home != null && home.equalsIgnoreCase(u.getHost())) return false;
+                    openExternal(u); return true;
                 }
-                return false;
+                if (sc.equals("tel") || sc.equals("geo") || sc.equals("whatsapp") || sc.equals("google.navigation") || sc.equals("sms") || sc.equals("mailto")) { openExternal(u); return true; }
+                return !sc.equals("about") && !sc.equals("data") && !sc.equals("blob");
             }
         });
 
@@ -206,11 +223,41 @@ public class MainActivity extends AppCompatActivity {
         } catch (Throwable ignored) {}
     }
 
-    private void loadDriverUrl() {
-        SharedPreferences p = getSharedPreferences(PREFS, MODE_PRIVATE);
-        String url = p.getString(KEY_URL, "");
-        if (url == null || url.isEmpty()) url = DEFAULT_URL; // يفتح على طول من غير ما يسأل
-        web.loadUrl(url);
+    private String baseUrl() {
+        String url = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_URL, "");
+        return url == null || url.isEmpty() ? DEFAULT_URL : url;   // يفتح على طول من غير ما يسأل
+    }
+
+    private void loadDriverUrl() { web.loadUrl(baseUrl()); }
+
+    private boolean openExternal(Uri u) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, u).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); return true; }
+        catch (Throwable e) { return false; }
+    }
+
+    // ===================== التأكد إن التتبع هيشتغل في الخلفية =====================
+    private boolean asked = false;
+    private AlertDialog askDlg;
+
+    private void checkTracking() {
+        if (askDlg != null && askDlg.isShowing()) return;
+        android.location.LocationManager lm = (android.location.LocationManager) getSystemService(LOCATION_SERVICE);
+        boolean on = false;
+        try { on = lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER); } catch (Throwable ignored) {}
+        if (!on) { ask("الـ GPS مقفول", "افتح الموقع من إعدادات الموبايل عشان الإدارة تشوفك لما توصل.", new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS)); return; }
+        boolean fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        boolean bg = Build.VERSION.SDK_INT < 29 || ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED;
+        if ((!fine || !bg) && !asked) {
+            asked = true;
+            ask("إذن الموقع ناقص", "افتح الأذونات ← الموقع، واختار «السماح طول الوقت» ومعاها «الموقع الدقيق».\n\nالموقع بيتبعت وقت الشغل بس: وانت معاك أوردر أو شيفت مفتوح، أو في خلال 3 ساعات من آخر أوردر أو آخر مرة فتحت التطبيق.",
+                new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName())));
+        }
+    }
+
+    private void ask(String title, String msg, final Intent go) {
+        askDlg = new AlertDialog.Builder(this).setTitle(title).setMessage(msg)
+            .setPositiveButton("افتح الإعدادات", (d, w) -> { try { startActivity(go); } catch (Throwable ignored) {} })
+            .setNegativeButton("بعدين", null).show();
     }
 
     // أول تشغيل: اطلب رابط صفحة الطيار (يتسجّل ومايتسألش تاني)
@@ -247,6 +294,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     public void onRequestPermissionsResult(int req, @NonNull String[] perms, @NonNull int[] res) {
         super.onRequestPermissionsResult(req, perms, res);
+        startKeepAlive();   // الإذن اتاخد: شغّل التتبع على طول
         // اطلب إذن الموقع في الخلفية بعد الموافقة على الموقع العادي (أندرويد 10+)
         if (Build.VERSION.SDK_INT >= 29 &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
@@ -258,21 +306,28 @@ public class MainActivity extends AppCompatActivity {
 
     private void startKeepAlive() {
         Intent i = new Intent(this, KeepAliveService.class);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+        try { if (Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i); } catch (Throwable ignored) {}
     }
 
     // مهم: ما نوقّفش مؤقتات الصفحة لما التطبيق يروح للخلفية — عشان الصوت والبولينج يفضلوا شغالين
     @Override protected void onPause() {
         super.onPause();
         isForeground = false;
+        markOpen();
         // احفظ الكوكيز (جلسة الدخول) عشان الخدمة تقدر تفحص السيرفر وهو في الخلفية
         try { android.webkit.CookieManager.getInstance().flush(); } catch (Throwable ignored) {}
         // لا نستدعي web.onPause() عمدًا — عشان البولينج والصوت يفضلوا شغالين
     }
 
+    private final Runnable checkTask = () -> { if (isForeground && !isFinishing()) checkTracking(); };
+    private void markOpen() { getSharedPreferences(PREFS, MODE_PRIVATE).edit().putLong(KeepAliveService.KEY_LAST_OPEN, System.currentTimeMillis()).apply(); }
+
     @Override protected void onResume() {
         super.onResume();
         isForeground = true;
+        markOpen();
+        startKeepAlive();
+        ui.postDelayed(checkTask, 4000);
         web.resumeTimers();
         retryNow();
         // الكابتن فتح التطبيق — وقّف أي رنين تنبيه شغّال
@@ -286,7 +341,8 @@ public class MainActivity extends AppCompatActivity {
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
         try { if (netCb != null) ((android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE)).unregisterNetworkCallback(netCb); } catch (Throwable ignored) {}
-        stopService(new Intent(this, KeepAliveService.class));
+        try { if (askDlg != null) askDlg.dismiss(); } catch (Throwable ignored) {}
+        // الخدمة بتفضل شغالة: قفل الشاشة أو التطبيق ما يوقفش التتبع وقت الشغل
         super.onDestroy();
     }
 }

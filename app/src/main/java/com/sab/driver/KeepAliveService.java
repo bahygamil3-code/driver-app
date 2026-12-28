@@ -49,6 +49,11 @@ public class KeepAliveService extends Service {
     private static final String ACTION_STOP_ALARM = "com.sab.driver.STOP_ALARM";
     private static final long ALARM_MAX_MS = 120000; // أقصى مدة رنين مستمر (دقيقتين) لو محدش رد
 
+    static final String KEY_LAST_OPEN = "last_open_at";
+    private static final long TRACK_AFTER_OPEN_MS = 3 * 3600000L;
+
+    private LocationTracker tracker;
+    private volatile boolean tracking = false;
     private PowerManager.WakeLock wakeLock;
     private volatile boolean running = true;
     private Thread poller;
@@ -63,32 +68,53 @@ public class KeepAliveService extends Service {
         super.onCreate();
         createChannels();
 
-        Intent open = new Intent(this, MainActivity.class);
-        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
-            PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
-
-        Notification n = new Notification.Builder(this, CH_KEEP)
-            .setContentTitle("كابتن الدليفري شغّال")
-            .setContentText("التتبع والتنبيهات شغّالة في الخلفية")
-            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setContentIntent(pi)
-            .setOngoing(true)
-            .build();
-
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
-        } else {
-            startForeground(1, n);
-        }
+        goForeground();
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "driver:keepalive");
         wakeLock.setReferenceCounted(false);
         wakeLock.acquire();
 
+        tracker = new LocationTracker(getApplicationContext(), apiUrl("driver_track"));
         startPolling();
+    }
+
+    /** الإشعار الثابت. نوع «الموقع» محتاج إذن الموقع، ومن غيره أندرويد 14 بيقفل التطبيق، فبنضيفه بعد ما الإذن يتاخد. */
+    private void goForeground() {
+        Intent open = new Intent(this, MainActivity.class);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open,
+            PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0));
+        Notification.Builder nb = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CH_KEEP) : new Notification.Builder(this);
+        Notification n = nb
+            .setContentTitle("كابتن الدليفري شغّال")
+            .setContentText(tracking ? "📍 موقعك بيتبعت للإدارة وقت الشغل" : "التنبيهات شغّالة، وتتبع الموقع واقف")
+            .setSmallIcon(android.R.drawable.ic_menu_mylocation)
+            .setContentIntent(pi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build();
+        boolean loc = LocationTracker.hasPermission(this);
+        try {
+            if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, (loc ? ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION : 0) | ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            else if (Build.VERSION.SDK_INT >= 29 && loc) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION);
+            else startForeground(1, n);
+        } catch (Throwable e) {
+            // بعد إعادة تشغيل الموبايل من غير إذن «طول الوقت»: نكمّل بالتنبيهات بس
+            try {
+                if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK); else startForeground(1, n);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /** التتبع شغال: لو السيرفر قال إنه وقت شغل، أو الطيار فتح التطبيق في آخر 3 ساعات */
+    private void updateTracking() {
+        boolean open = System.currentTimeMillis() - getPrefs().getLong(KEY_LAST_OPEN, 0) < TRACK_AFTER_OPEN_MS;
+        boolean want = (Boolean.TRUE.equals(tracker.serverTrack) || open || MainActivity.isForeground)
+            && !getPrefs().getString("device_token", "").isEmpty() && LocationTracker.hasPermission(this);
+        if (want && !tracker.isOn()) tracker.start();
+        else if (!want && tracker.isOn()) tracker.stop();
+        if (tracking != tracker.isOn()) { tracking = tracker.isOn(); goForeground(); }
+        if (tracking) tracker.flush();
     }
 
     @Override
@@ -96,6 +122,8 @@ public class KeepAliveService extends Service {
         if (intent != null && ACTION_STOP_ALARM.equals(intent.getAction())) {
             stopAlarm();
         }
+        goForeground();   // الإذن ممكن يكون اتاخد بعد أول تشغيل
+        if (poller != null) poller.interrupt();   // راجع حالة التتبع على طول
         return START_STICKY;
     }
 
@@ -118,7 +146,8 @@ public class KeepAliveService extends Service {
                     boolean polled = pollOnce(firstRun);
                     if (polled) firstRun = false;
                 } catch (Throwable ignored) {}
-                try { Thread.sleep(POLL_MS); } catch (InterruptedException e) { break; }
+                try { updateTracking(); } catch (Throwable ignored) {}
+                try { Thread.sleep(POLL_MS); } catch (InterruptedException e) { if (!running) break; }
             }
         }, "driver-poller");
         poller.setDaemon(true);
@@ -152,6 +181,7 @@ public class KeepAliveService extends Service {
 
         JSONObject root = new JSONObject(sb.toString());
         if (!root.optBoolean("ok", false)) return true;
+        if (root.has("track")) tracker.serverTrack = root.optBoolean("track");
         JSONArray orders = root.optJSONArray("orders");
         if (orders == null) return true;
 
@@ -180,7 +210,7 @@ public class KeepAliveService extends Service {
         return true;
     }
 
-    private String buildPollUrl(String token) {
+    private String apiUrl(String endpoint) {
         String base = getPrefs().getString(KEY_URL, "");
         if (base == null || base.isEmpty()) base = DEFAULT_URL;
         // شيل الكويري (?route=...) واستبدل آخر جزء (index.php) بـ api.php?endpoint=driver_poll
@@ -188,7 +218,11 @@ public class KeepAliveService extends Service {
         if (q >= 0) base = base.substring(0, q);
         int slash = base.lastIndexOf('/');
         String dir = slash >= 0 ? base.substring(0, slash + 1) : base + "/";
-        String url = dir + "api.php?endpoint=driver_poll";
+        return dir + "api.php?endpoint=" + endpoint;
+    }
+
+    private String buildPollUrl(String token) {
+        String url = apiUrl("driver_poll");
         if (token != null && !token.isEmpty()) {
             try { url += "&token=" + java.net.URLEncoder.encode(token, "UTF-8"); } catch (Exception e) {}
         }
@@ -302,6 +336,7 @@ public class KeepAliveService extends Service {
     public void onDestroy() {
         running = false;
         stopAlarm();
+        if (tracker != null) tracker.shutdown();
         if (poller != null) poller.interrupt();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
